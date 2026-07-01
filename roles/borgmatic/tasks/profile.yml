@@ -1,0 +1,102 @@
+---
+# Included once per profile by main.yml with profile_name
+# set to the current profile key.
+#
+# Merge semantics:
+#   - patterns: defaults entries followed by host entries, concatenated.
+#   - systemd_timer: defaults entries followed by host entriesi. Host
+#     overrides by name.a
+#   - everything else: a normal recursive combine (host wins on conflicts).
+- name: Build merged config for {{ profile_name }}
+  ansible.builtin.set_fact:
+    bm: "{{ bm | default({}) | combine({profile_name: _merged_profile}) }}"
+  vars:
+    _defaults_profile: "{{ borgmatic_defaults[profile_name] | default({}) }}"
+    _host_profile: "{{ borgmatic[profile_name] }}"
+    _defaults_timers: "{{ _defaults_profile.systemd_timer | default([]) }}"
+    _host_timers: "{{ _host_profile.systemd_timer | default([]) }}"
+    _host_timer_names: "{{ _host_timers | map(attribute='name') | list }}"
+    _merged_profile: >-
+      {{
+        _defaults_profile
+        | combine(_host_profile, recursive=True)
+        | combine({
+            'patterns':
+              (_defaults_profile.patterns | default([]))
+              + (_host_profile.patterns | default([])),
+            'systemd_timer':
+              (_defaults_timers | rejectattr('name', 'in', _host_timer_names) | list)
+              + _host_timers
+          })
+      }}
+
+- name: Show merged config for {{ profile_name }}
+  ansible.builtin.debug:
+    var: bm[profile_name]
+  when: borgmatic_debug | bool
+
+- name: Report config file being written for {{ profile_name }}
+  ansible.builtin.debug:
+    msg: "Writing /etc/borgmatic/{{ profile_name }}.yaml"
+  when: borgmatic_debug | bool
+
+- name: Write borgmatic config for {{ profile_name }}
+  ansible.builtin.copy:
+    dest: "/etc/borgmatic/{{ profile_name }}.yaml"
+    # TODO: systemd_timer should not be hardcoded here, introduce a
+    # role-based list, set from defaults. Patches appreciated.
+    content: >-
+      {{
+        dict(bm[profile_name].items() | rejectattr('0', 'equalto', 'systemd_timer'))
+        | to_nice_yaml(indent=2)
+      }}
+    mode: "{{ borgmatic_config_mode }}"
+    owner: "{{ borgmatic_config_owner }}"
+    group: "{{ borgmatic_config_group }}"
+
+- name: Install systemd service units for timers ({{ profile_name }})
+  ansible.builtin.template:
+    src: borgmatic.service.j2
+    dest: "/etc/systemd/system/borgmatic-{{ item.name }}@.service"
+    mode: "0644"
+  vars:
+    action_value: "{{ item.action | default([]) }}"
+    action_args: "{{ action_value if action_value is string else action_value | join(' ') }}"
+    action_label: "{{ action_args if action_args else item.name }}"
+    flock_timeout: "{{ item.flock_timeout | default(borgmatic_flock_timeout) }}"
+    verbosity: "{{ item.verbosity | default(borgmatic_verbosity) }}"
+    syslog_verbosity: "{{ item.syslog_verbosity | default(borgmatic_syslog_verbosity) }}"
+  loop: "{{ bm[profile_name].systemd_timer | default([]) }}"
+  loop_control:
+    label: "/etc/systemd/system/borgmatic-{{ item.name }}@.service"
+  notify: Systemd daemon-reload
+
+- name: Generate systemd timers for {{ profile_name }}
+  ansible.builtin.template:
+    src: borgmatic.timer.j2
+    dest: "/etc/systemd/system/borgmatic-{{ item.name }}@{{ profile_name }}.timer"
+    mode: "0644"
+  vars:
+    profile: "{{ profile_name }}"
+    timer: "{{ item }}"
+  loop: "{{ bm[profile_name].systemd_timer | default([]) }}"
+  loop_control:
+    label: "/etc/systemd/system/borgmatic-{{ item.name }}@{{ profile_name }}.timer"
+  notify: Systemd daemon-reload
+
+- name: Flush handlers so units are reloaded before enabling/starting
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start timers ({{ profile_name }})
+  ansible.builtin.systemd:
+    name: "borgmatic-{{ item.name }}@{{ profile_name }}.timer"
+    enabled: "{{ borgmatic_timers_enabled and (item.enabled | default(true) | bool) }}"
+    state: >-
+      {{
+        'started'
+        if (borgmatic_timers_enabled and (item.enabled | default(true) | bool))
+        else 'stopped'
+      }}
+  loop: "{{ bm[profile_name].systemd_timer | default([]) }}"
+  loop_control:
+    label: "/etc/systemd/system/borgmatic-{{ item.name }}@{{ profile_name }}.timer"

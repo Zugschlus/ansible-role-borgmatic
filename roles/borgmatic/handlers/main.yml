@@ -1,0 +1,7 @@
+---
+- name: Systemd daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true
+- name: Run systemd-tmpfiles
+  ansible.builtin.command:
+    cmd: systemd-tmpfiles --create

@@ -1,0 +1,90 @@
+---
+dependency:
+  name: galaxy
+
+driver:
+  name: podman
+
+platforms:
+  - name: borgmatic-debian
+    image: docker.io/geerlingguy/docker-debian13-ansible:latest
+    command: /lib/systemd/systemd
+    privileged: true
+
+    cgroupns_mode: host
+
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+
+    tmpfs:
+      /run: rw,exec,nosuid,size=65536k
+      /run/lock: rw,exec,nosuid,size=65536k
+
+    pre_build_image: true
+
+provisioner:
+  name: ansible
+  inventory:
+    host_vars:
+      borgmatic-debian:
+        borgmatic_defaults:
+          home:
+            source_directories: ["/home"]
+            repositories:
+              - path: "/var/lib/borgmatic-test-repo"
+            patterns:
+              - "- /home/*/.cache"
+            systemd_timer:
+              - name: "create"
+                action: "create"
+                on_calendar: "*-*-* 02:00:00"
+                randomized_delay_sec: "10m"
+              - name: "all"
+                action:
+                  - "prune"
+                  - "check"
+                on_calendar: "Sun *-*-* 03:00:00"
+                randomized_delay_sec: "10m"
+          unmanaged:
+            # Present only in borgmatic_defaults. Must never be written or
+            # scheduled, since "borgmatic" never opts into it.
+            source_directories: ["/srv/never-backed-up"]
+        borgmatic:
+          home:
+            patterns:
+              - "- /home/*/Downloads"
+            systemd_timer:
+              # Overrides defaults' "borgmatic-create" entry (same name)
+              # with a different schedule.
+              - name: "create"
+                action: "create"
+                on_calendar: "*-*-* 04:00:00"
+                randomized_delay_sec: "10m"
+          bare:
+            # Present only in "borgmatic", no matching borgmatic_defaults
+            # key. Should get a config file but no timers (no systemd_timer
+            # defined for it anywhere).
+            source_directories: ["/srv/bare"]
+          shared_unit_profile:
+            # Reuses the same timer "name" ("borgmatic-create") as the
+            # "home" profile, with the same action -- the two profiles
+            # must share a single borgmatic-create@.service.
+            source_directories: ["/srv/shared"]
+            systemd_timer:
+              - name: "create"
+                action: "create"
+                on_calendar: "*-*-* 05:00:00"
+                enabled: false
+        # Point at the stub binary installed in prepare.yml instead of a
+        # real borgmatic install, since this role's job is config/unit
+        # generation, not running actual backups.
+        borgmatic_binary_path: /usr/local/bin/borgmatic
+        # Show full merge/debug output during the test run.
+        borgmatic_debug: true
+  config_options:
+    defaults:
+      interpreter_python: auto_silent
+      callbacks_enabled: profile_tasks
+
+verifier:
+  name: ansible

@@ -1,0 +1,236 @@
+---
+- name: Verify
+  hosts: all
+  gather_facts: false
+  tasks:
+    # --- Config files: only profiles defined in "borgmatic" exist ---
+
+    - name: Stat all expected/unexpected config files
+      ansible.builtin.stat:
+        path: "/etc/borgmatic/{{ item }}.yaml"
+      loop:
+        - home
+        - bare
+        - shared_unit_profile
+        - unmanaged
+      register: _profile_stats
+
+    - name: Assert host-defined profiles exist, defaults-only profile does not
+      ansible.builtin.assert:
+        that:
+          - (_profile_stats.results | selectattr('item', 'equalto', 'home') | first).stat.exists
+          - (_profile_stats.results | selectattr('item', 'equalto', 'bare') | first).stat.exists
+          - (_profile_stats.results | selectattr('item', 'equalto', 'shared_unit_profile') | first).stat.exists
+          - not (_profile_stats.results | selectattr('item', 'equalto', 'unmanaged') | first).stat.exists
+        fail_msg: >-
+          A profile present only in borgmatic_defaults ('unmanaged') must
+          never be written; profiles present in "borgmatic" must always
+          be written.
+
+    - name: Assert config file permissions are restrictive
+      ansible.builtin.assert:
+        that:
+          - (_profile_stats.results | selectattr('item', 'equalto', 'home') | first).stat.mode == '0600'
+        fail_msg: "Generated borgmatic config files must be mode 0600."
+
+    - name: Stat /etc/borgmatic directory
+      ansible.builtin.stat:
+        path: /etc/borgmatic
+      register: _borgmatic_dir
+
+    - name: Assert directory is 0700
+      ansible.builtin.assert:
+        that:
+          - _borgmatic_dir.stat.mode == '0700'
+
+    # --- home.yaml content: merge correctness, systemd_timer stripped ---
+
+    - name: Read back home.yaml
+      ansible.builtin.slurp:
+        src: /etc/borgmatic/home.yaml
+      register: _home_yaml_raw
+
+    - name: Parse home.yaml
+      ansible.builtin.set_fact:
+        _home_yaml: "{{ _home_yaml_raw.content | b64decode | from_yaml }}"
+
+    - name: Assert home.yaml merged defaults with host overrides
+      ansible.builtin.assert:
+        that:
+          - _home_yaml.source_directories == ["/home"]
+          - _home_yaml.repositories[0].path == "/var/lib/borgmatic-test-repo"
+          - "'- /home/*/.cache' in _home_yaml.patterns"
+          - "'- /home/*/Downloads' in _home_yaml.patterns"
+          - _home_yaml.patterns.index('- /home/*/.cache') < _home_yaml.patterns.index('- /home/*/Downloads')
+          - _home_yaml.patterns | length == 2
+          - "'systemd_timer' not in _home_yaml"
+        fail_msg: >-
+          home.yaml must contain borgmatic_defaults' source_directories
+          and repositories (host doesn't override them), patterns
+          concatenated defaults-then-host with no duplication, and must
+          NOT contain systemd_timer (role-internal metadata, not a
+          borgmatic config key).
+
+    # --- bare.yaml / shared_unit_profile.yaml: no leakage from defaults ---
+
+    - name: Read back bare.yaml and shared_unit_profile.yaml
+      ansible.builtin.slurp:
+        src: "/etc/borgmatic/{{ item }}.yaml"
+      loop:
+        - bare
+        - shared_unit_profile
+      register: _other_yaml_raw
+
+    - name: Parse bare.yaml and shared_unit_profile.yaml
+      ansible.builtin.set_fact:
+        _bare_yaml: "{{ (_other_yaml_raw.results | selectattr('item', 'equalto', 'bare') | first).content | b64decode | from_yaml }}"
+        _shared_yaml: "{{ (_other_yaml_raw.results | selectattr('item', 'equalto', 'shared_unit_profile') | first).content | b64decode | from_yaml }}"
+
+    - name: Assert bare.yaml and shared_unit_profile.yaml have only their own data
+      ansible.builtin.assert:
+        that:
+          - _bare_yaml.source_directories == ["/srv/bare"]
+          - _bare_yaml.patterns == []
+          - "'repositories' not in _bare_yaml"
+          - _shared_yaml.source_directories == ["/srv/shared"]
+          - _shared_yaml.patterns == []
+          - "'repositories' not in _shared_yaml"
+        fail_msg: >-
+          Neither 'bare' nor 'shared_unit_profile' has a matching
+          borgmatic_defaults key, so neither must pick up home's
+          repositories/source_directories.
+
+    # --- systemd units: services deduplicated by name, correct timer set ---
+
+    - name: Stat service units
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/{{ item }}@.service"
+      loop:
+        - borgmatic-create
+        - borgmatic-all
+      register: _service_stats
+
+    - name: Assert exactly the two expected services exist
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+      loop: "{{ _service_stats.results }}"
+      loop_control:
+        label: "{{ item.item }}@.service"
+
+    - name: Find all generated borgmatic timer units
+      ansible.builtin.find:
+        paths: /etc/systemd/system
+        patterns: "borgmatic-*.timer"
+      register: _all_timers
+
+    - name: Assert exactly the three expected timers exist, no more
+      ansible.builtin.assert:
+        that:
+          - (_all_timers.files | map(attribute='path') | map('basename') | sort) ==
+            (['borgmatic-all@home.timer', 'borgmatic-create@home.timer', 'borgmatic-create@shared_unit_profile.timer'] | sort)
+        fail_msg: >-
+          Expected exactly one timer for home/borgmatic-all, one for
+          home/borgmatic-create (overridden by host), and one for
+          shared_unit_profile/borgmatic-create. 'bare' must get none,
+          since it defines no systemd_timer.
+
+    - name: Check rendered service content for the shared borgmatic-create unit
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/borgmatic-create@.service
+      register: _service_content
+
+    - name: Assert service content fully rendered, correct action and binary, default flock/verbosity
+      ansible.builtin.assert:
+        that:
+          - _unrendered_marker not in (_service_content.content | b64decode)
+          - "'/usr/local/bin/borgmatic create' in (_service_content.content | b64decode)"
+          - "'flock --exclusive --timeout 3600' in (_service_content.content | b64decode)"
+          - "'--verbosity -2 --syslog-verbosity 1' in (_service_content.content | b64decode)"
+        fail_msg: >-
+          The service template must fully render action/binary path vars,
+          join the create action into the ExecStart line, and use the
+          default flock_timeout (3600) / verbosity (-2) / syslog_verbosity
+          (1) since none of the timer entries override them.
+      vars:
+        _unrendered_marker: "{{ '{{' }}"
+
+    - name: Check rendered service content for the list-action borgmatic-all unit
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/borgmatic-all@.service
+      register: _all_service_content
+
+    - name: Assert list-valued action is space-joined correctly
+      ansible.builtin.assert:
+        that:
+          - _unrendered_marker not in (_all_service_content.content | b64decode)
+          - "'/usr/local/bin/borgmatic prune check' in (_all_service_content.content | b64decode)"
+        fail_msg: >-
+          A list-valued action (['prune', 'check']) must be rendered
+          as space-joined flags in ExecStart.
+      vars:
+        _unrendered_marker: "{{ '{{' }}"
+
+    - name: Check the host-overridden timer's schedule
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/borgmatic-create@home.timer
+      register: _home_create_timer
+
+    - name: Assert host's systemd_timer entry overrode defaults' by name
+      ansible.builtin.assert:
+        that:
+          - "'OnCalendar=*-*-* 04:00:00' in (_home_create_timer.content | b64decode)"
+        fail_msg: >-
+          "borgmatic"'s "borgmatic-create" entry (04:00) must replace
+          borgmatic_defaults' "borgmatic-create" entry (02:00) for the
+          home profile, not coexist with it.
+
+    - name: Check shared_unit_profile's timer schedule
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/borgmatic-create@shared_unit_profile.timer
+      register: _shared_create_timer
+
+    - name: Assert shared_unit_profile's own schedule is used, independent of home's
+      ansible.builtin.assert:
+        that:
+          - "'OnCalendar=*-*-* 05:00:00' in (_shared_create_timer.content | b64decode)"
+        fail_msg: >-
+          shared_unit_profile's timer entry (05:00) is independent of
+          home's timer entry (04:00) for the same name, even though they
+          share a single borgmatic-create@.service.
+
+    # --- systemd state: enabled/active per-entry, honoring "enabled: false" ---
+
+    - name: Gather systemd unit facts for enabled timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+      check_mode: true
+      loop:
+        - borgmatic-create@home.timer
+        - borgmatic-all@home.timer
+      register: _enabled_timer_facts
+
+    - name: Assert enabled timers are enabled and active
+      ansible.builtin.assert:
+        that:
+          - item.status.UnitFileState == 'enabled'
+          - item.status.ActiveState == 'active'
+      loop: "{{ _enabled_timer_facts.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Gather systemd unit facts for the explicitly-disabled timer
+      ansible.builtin.systemd:
+        name: "borgmatic-create@shared_unit_profile.timer"
+      check_mode: true
+      register: _disabled_timer_fact
+
+    - name: Assert the enabled-false timer is disabled and inactive
+      ansible.builtin.assert:
+        that:
+          - _disabled_timer_fact.status.UnitFileState != 'enabled'
+          - _disabled_timer_fact.status.ActiveState != 'active'
+        fail_msg: >-
+          shared_unit_profile's timer entry sets enabled: false and must
+          end up stopped/disabled, independent of the other timers sharing
+          its service unit.

@@ -1,0 +1,21 @@
+---
+galaxy_info:
+  role_name: borgmatic
+  author: Marc Haber <mh+ansible-roles@incluesion.de>
+  description: Ansible role for borgmatic backup configuration
+  license: Apache-2.0
+
+  min_ansible_version: "2.14"
+
+  platforms:
+    - name: Debian
+      versions:
+        - trixie
+        - forky
+
+  galaxy_tags:
+    - borg
+    - borgmatic
+    - backup
+
+dependencies: []

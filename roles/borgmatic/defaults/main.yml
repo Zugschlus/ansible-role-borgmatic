@@ -1,0 +1,37 @@
+---
+# borgmatic_defaults and borgmatic are both dicts keyed by "profile name".
+#
+# Only profiles present in "borgmatic" are managed by this role.
+# borgmatic_defaults is a pool of shared defaults layered underneath
+# whatever "borgmatic" defines for that same key (host overrides/extends
+# defaults, recursively, with 'patterns' and 'systemd_timer' lists
+# concatenated rather than overwritten) and written to
+# /etc/borgmatic/<profile>.yaml
+#
+# see README.md for the expected shape of configuration.
+borgmatic_defaults: {}
+borgmatic: {}
+
+# Path to the borgmatic binary, used by the generated @.service units.
+borgmatic_binary_path: /usr/bin/borgmatic
+
+# Permissions for the generated /etc/borgmatic/<profile>.yaml files.
+# These commonly contain repository passphrases, so default is restrictive.
+borgmatic_config_mode: "0600"
+borgmatic_config_owner: root
+borgmatic_config_group: root
+
+# Global kill switch ANDed with each timer entry's own "enabled" field.
+# Set to false to force every timer stopped/disabled regardless of what
+# individual timer entries say.
+borgmatic_timers_enabled: true
+
+# Defaults for systemd_timer entries that don't set their own
+# flock_timeout / verbosity / syslog_verbosity.
+borgmatic_flock_timeout: 3600
+borgmatic_verbosity: -2
+borgmatic_syslog_verbosity: 1
+
+# If true, prints each profile's fully-merged configuration (including
+# systemd_timer entries) via debug output during the run.
+borgmatic_debug: false

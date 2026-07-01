@@ -1,0 +1,30 @@
+name: Galaxy Publish
+
+on:
+  push:
+    tags:
+      - "*"
+
+jobs:
+  galaxy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install ansible-core
+
+      - name: Import to Galaxy
+        env:
+          ANSIBLE_GALAXY_TOKEN: ${{ secrets.ANSIBLE_GALAXY_TOKEN }}
+        run: |
+          ansible-galaxy role import \
+            --api-key "$ANSIBLE_GALAXY_TOKEN" \
+            incluesion borgmatic

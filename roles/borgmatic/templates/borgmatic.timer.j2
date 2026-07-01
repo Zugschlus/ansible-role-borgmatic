@@ -1,0 +1,11 @@
+# this file is managed by ansible (incluesion.borgmatic)
+
+[Unit]
+Description=Borgmatic {{ profile }}/{{ timer.name }}
+
+[Timer]
+OnCalendar={{ timer.on_calendar }}
+RandomizedDelaySec={{ timer.randomized_delay_sec | default('0') }}
+
+[Install]
+WantedBy=timers.target

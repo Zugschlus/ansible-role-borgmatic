@@ -1,0 +1,36 @@
+---
+- name: Install borgmatic packages
+  ansible.builtin.apt:
+    name: "borgmatic"
+    state: "latest"
+
+- name: Configure borgmatic - disable timer from package
+  ansible.builtin.systemd_service:
+    unit: "borgmatic.timer"
+    enabled: "false"
+    state: "stopped"
+
+- name: Configure tmpfiles for borgmatic runtime directory
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/borgmatic.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      d /run/borgmatic 0755 root root -
+  notify: Run systemd-tmpfiles
+  when: (borgmatic | default({})).keys() | length > 0
+
+- name: Ensure /etc/borgmatic exists
+  ansible.builtin.file:
+    path: /etc/borgmatic
+    state: directory
+    mode: "0700"
+    owner: "{{ borgmatic_config_owner }}"
+    group: "{{ borgmatic_config_group }}"
+
+- name: Process each profile defined in borgmatic
+  ansible.builtin.include_tasks: profile.yml
+  loop: "{{ (borgmatic | default({})).keys() | list }}"
+  loop_control:
+    loop_var: profile_name
